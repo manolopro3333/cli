@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/manolopro3333/cli/src/cmd"
+	"github.com/manolopro3333/cli/src/service"
 	spotifystatus "github.com/manolopro3333/cli/src/status/spotify"
 	"github.com/manolopro3333/cli/src/utils"
 	"github.com/manolopro3333/cli/src/utils/isAdmin"
@@ -273,6 +274,10 @@ func main() {
 
 		watchGroup.Wait()
 		return
+
+	case "service":
+		service.Start(version)
+		return
 	}
 
 	cmd.InitPaths()
@@ -399,6 +404,8 @@ watch               Enter watch mode.
                         "-s" (for the active theme; color.ini, user.css, theme.js, and assets)
                         "-l" (for all of the above)
 
+service             Run the background monitor that updates the CLI and reapplies
+                    Spicetify after Spotify updates. Started automatically at login.
 
 restart             Restart Spotify client.
 

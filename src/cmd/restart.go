@@ -14,6 +14,21 @@ import (
 	"github.com/manolopro3333/cli/src/utils"
 )
 
+// SpotifyIsRunning reports whether a Spotify process is currently running.
+func SpotifyIsRunning() bool {
+	switch runtime.GOOS {
+	case "windows":
+		// The "no tasks" message is localized, so look for the process name.
+		output, _ := exec.Command("tasklist", "/FI", "ImageName eq spotify.exe").Output()
+		return bytes.Contains(bytes.ToLower(output), []byte("spotify.exe"))
+	case "linux":
+		return exec.Command("pgrep", "-x", "spotify").Run() == nil
+	case "darwin":
+		return exec.Command("pgrep", "-x", "Spotify").Run() == nil
+	}
+	return false
+}
+
 func SpotifyKill() error {
 	switch runtime.GOOS {
 	case "windows":

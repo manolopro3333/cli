@@ -184,7 +184,8 @@ function Enable-SpicetifyServiceStartup {
     }
 
     $spicetifyExe = Join-Path $spicetifyFolderPath 'spicetify.exe'
-    $content = "@echo off`r`ncd /d `"$spicetifyFolderPath`"`r`nstart `"`" /min `"$spicetifyExe`" service`r`n"
+    $quotedExe = $spicetifyExe.Replace("'", "''")
+    $content = "@echo off`r`npowershell -NoProfile -WindowStyle Hidden -Command `"Start-Process -WindowStyle Hidden -FilePath '$quotedExe' -ArgumentList 'service'`"`r`n"
     Set-Content -Path $startupFile -Value $content -Encoding Ascii
   }
   end {

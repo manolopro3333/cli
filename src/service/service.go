@@ -1,7 +1,10 @@
 package service
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/manolopro3333/cli/src/cmd"
@@ -10,180 +13,167 @@ import (
 	"github.com/manolopro3333/cli/src/utils"
 )
 
-// Start runs the background service loop which monitors Spotify and reapplies Spicetify when needed.
+const (
+	updateCheckEvery = 6 * time.Hour
+	updateRetryEvery = 10 * time.Minute
+	// Spotify's updater may still be writing files when a change is first seen.
+	settleDelay = 15 * time.Second
+	maxBackoff  = time.Hour
+	maxLogSize  = 1 << 20
+)
+
+// Start runs the background loop which keeps Spicetify applied: it updates the
+// CLI when a new release is published and re-runs backup/apply whenever Spotify
+// loses the patch (for example after Spotify updates itself).
+//
+// Patching is delegated to child processes, so that a fatal error there does not
+// stop the service and a freshly updated binary is used right away.
 func Start(spicetifyVersion string) {
 	cmd.InitConfig(true)
 	cmd.InitPaths()
-	cmd.InitSetting()
 
-	cfg := utils.ParseConfig(cmd.GetConfigPath())
-	setting := cfg.GetSection("Setting")
-	serviceSection := cfg.GetSection("Service")
-
-	if !serviceSection.Key("auto_update").MustBool(true) {
-		utils.PrintInfo("Service is disabled in config (Service.auto_update=0).")
-		return
+	exe, err := os.Executable()
+	if err != nil {
+		utils.Fatal(err)
 	}
+	logPath := filepath.Join(filepath.Dir(cmd.GetConfigPath()), "service.log")
+	writeLog(logPath, "Service started (spicetify "+spicetifyVersion+")\n")
 
-	spotifyPath := utils.ReplaceEnvVarsInString(setting.Key("spotify_path").String())
-	prefsPath := utils.ReplaceEnvVarsInString(setting.Key("prefs_path").String())
-	appsPath := filepath.Join(spotifyPath, "Apps")
-	backupPath := utils.GetStateFolder("Backup")
-	backupVersion := cfg.GetSection("Backup").Key("version").MustString("")
-	interval := time.Duration(serviceSection.Key("interval_seconds").MustInt(60)) * time.Second
-
-	// Initialize with old timestamp so first iteration triggers update check on startup.
-	lastState := serviceState{
-		applied:         spotifystatus.Get(appsPath).IsApplied(),
-		lastUpdateCheck: time.Now().Unix() - 6*3600 - 1,
-	}
+	var nextUpdateCheck, retryAt time.Time
+	backoff := time.Minute
 
 	for {
-		cfg = utils.ParseConfig(cmd.GetConfigPath())
-		serviceSection = cfg.GetSection("Service")
+		cfg := utils.ParseConfig(cmd.GetConfigPath())
+		serviceSection := cfg.GetSection("Service")
 		if !serviceSection.Key("auto_update").MustBool(true) {
-			utils.PrintInfo("Service disabled, stopping background monitor.")
+			writeLog(logPath, "Service disabled in config (Service.auto_update=0), stopping.\n")
 			return
 		}
+		interval := time.Duration(max(serviceSection.Key("interval_seconds").MustInt(60), 10)) * time.Second
 
-		setting = cfg.GetSection("Setting")
-		spotifyPath = utils.ReplaceEnvVarsInString(setting.Key("spotify_path").String())
-		prefsPath = utils.ReplaceEnvVarsInString(setting.Key("prefs_path").String())
-		appsPath = filepath.Join(spotifyPath, "Apps")
-		backupPath = utils.GetStateFolder("Backup")
-		backupVersion = cfg.GetSection("Backup").Key("version").MustString("")
-		interval = time.Duration(serviceSection.Key("interval_seconds").MustInt(60)) * time.Second
-
-		currentState := snapshotState(appsPath)
-		if currentState == lastState {
-			continue
+		if time.Now().After(nextUpdateCheck) {
+			updated, err := updateCLI(exe, logPath, spicetifyVersion)
+			if updated {
+				// Hand over to the new binary. Exiting also releases the old
+				// executable so the next update can delete it.
+				if err := exec.Command(exe, "service").Start(); err != nil {
+					writeLog(logPath, "Failed to restart service: "+err.Error()+"\n")
+				} else {
+					return
+				}
+			}
+			if err != nil {
+				writeLog(logPath, "Update check failed: "+err.Error()+"\n")
+				nextUpdateCheck = time.Now().Add(updateRetryEvery)
+			} else {
+				nextUpdateCheck = time.Now().Add(updateCheckEvery)
+			}
 		}
 
-		if needsHeal(lastState, currentState) {
-			utils.PrintInfo("Checking for Spicetify updates or reapplying patch...")
-			heal(spicetifyVersion, prefsPath, backupPath, backupVersion)
-			return
+		switch {
+		case pendingCommands() == nil:
+			backoff = time.Minute
+			retryAt = time.Time{}
+
+		case time.Now().After(retryAt):
+			time.Sleep(settleDelay)
+			if commands := pendingCommands(); commands != nil {
+				heal(exe, logPath, commands)
+				if pendingCommands() != nil {
+					writeLog(logPath, "Spicetify is still not applied, retrying in "+backoff.String()+"\n")
+					retryAt = time.Now().Add(backoff)
+					backoff = min(backoff*2, maxBackoff)
+				}
+			}
 		}
 
-		lastState = currentState
 		time.Sleep(interval)
 	}
 }
 
-type serviceState struct {
-	applied         bool
-	lastUpdateCheck int64
-}
-
-func snapshotState(appsPath string) serviceState {
-	state := serviceState{
-		applied:         spotifystatus.Get(appsPath).IsApplied(),
-		lastUpdateCheck: time.Now().Unix(),
-	}
-	return state
-}
-
-func needsHeal(previous, current serviceState) bool {
-	// Check if patch was lost.
-	if !current.applied {
-		return true
-	}
-
-	// Check if enough time has passed since last update check (6 hours).
-	if previous.lastUpdateCheck > 0 && (current.lastUpdateCheck-previous.lastUpdateCheck) > 6*3600 {
-		return true
-	}
-
-	return false
-}
-
-func heal(spicetifyVersion, prefsPath, backupPath, backupVersion string) bool {
-	cmd.InitConfig(true)
-	cmd.InitPaths()
-	cmd.InitSetting()
-
-	// Try to update Spicetify CLI if new version is available.
-	updated := cmd.Update(spicetifyVersion)
-
-	// If patch is not applied, reapply it.
+// pendingCommands returns the spicetify commands needed to get Spotify patched
+// again, or nil when there is nothing to do.
+func pendingCommands() []string {
 	cfg := utils.ParseConfig(cmd.GetConfigPath())
 	setting := cfg.GetSection("Setting")
-	spotifyPath := utils.ReplaceEnvVarsInString(setting.Key("spotify_path").String())
-	appsPath := filepath.Join(spotifyPath, "Apps")
+	appsPath := filepath.Join(utils.ReplaceEnvVarsInString(setting.Key("spotify_path").String()), "Apps")
+	prefsPath := utils.ReplaceEnvVarsInString(setting.Key("prefs_path").String())
 
-	if updated {
-		// After updating the CLI, ensure Spotify is restored to stock,
-		// re-backup (preprocess) and re-apply so preprocessing and assets
-		// are regenerated for the new version.
-		cmd.SpotifyKill()
-		cmd.Restore()
-		if err := utils.SetAutoApplyPaused(false); err != nil {
-			utils.PrintWarning("Failed to clear auto-apply pause after restore: " + err.Error())
+	// These are briefly missing while Spotify is updating or being reinstalled,
+	// and the status helpers below exit the process if so.
+	for _, path := range []string{appsPath, prefsPath} {
+		if _, err := os.Stat(path); err != nil {
+			return nil
 		}
-		cmd.Backup(spicetifyVersion, true)
-		cmd.Apply(spicetifyVersion)
-		utils.PrintSuccess("Reapplied Spicetify after CLI update")
-		utils.PrintSuccess("Update check completed")
-		return true
 	}
 
-	backStat := backupstatus.Get(prefsPath, backupPath, backupVersion)
-	if !backStat.IsBackuped() {
-		if utils.IsAutoApplyPaused() {
-			utils.PrintInfo("Auto-apply is paused because user restored Spotify.")
-			return false
-		}
-
-		spotStat := spotifystatus.Get(appsPath)
-		if backStat.IsOutdated() {
-			utils.PrintInfo("Backup is outdated; rebuilding for the new Spotify version...")
-			if spotStat.IsBackupable() {
-				rebuildBackupAndApply(spicetifyVersion)
-				return true
-			}
-			restoreBackupAndApply(spicetifyVersion)
-			return true
-		}
-
-		if backStat.IsEmpty() {
-			if spotStat.IsBackupable() {
-				utils.PrintInfo("Backup is missing; creating a new backup...")
-				rebuildBackupAndApply(spicetifyVersion)
-				return true
-			}
-		}
-
-		utils.PrintWarning("Backup is not ready; will reapply on next cycle.")
-		return false
+	spotStat := spotifystatus.Get(appsPath)
+	if spotStat.IsBackupable() {
+		return []string{"backup", "apply"}
 	}
 
-	if utils.IsAutoApplyPaused() {
-		utils.PrintInfo("Auto-apply is paused because user restored Spotify.")
-		return false
+	backupVersion := cfg.GetSection("Backup").Key("version").MustString("")
+	backStat := backupstatus.Get(prefsPath, utils.GetStateFolder("Backup"), backupVersion)
+	if spotStat.IsApplied() && backStat.IsOutdated() {
+		return []string{"restore", "backup", "apply"}
 	}
-
-	if !spotifystatus.Get(appsPath).IsApplied() {
-		cmd.SpotifyKill()
-		cmd.Apply(spicetifyVersion)
-		utils.PrintSuccess("Reapplied Spicetify")
-	}
-	return false
+	return nil
 }
 
-func rebuildBackupAndApply(spicetifyVersion string) {
-	cmd.SpotifyKill()
-	cmd.Backup(spicetifyVersion, true)
-	cmd.Apply(spicetifyVersion)
-	utils.PrintSuccess("Rebuilt backup and reapplied Spicetify")
+func heal(exe, logPath string, commands []string) {
+	wasRunning := cmd.SpotifyIsRunning()
+	if wasRunning {
+		cmd.SpotifyKill()
+	} else {
+		// Don't open Spotify if the user had it closed.
+		commands = append([]string{"-n"}, commands...)
+	}
+
+	if err := run(exe, logPath, commands...); err != nil {
+		writeLog(logPath, "Reapply failed: "+err.Error()+"\n")
+		if wasRunning {
+			cmd.SpotifyStart()
+		}
+	}
 }
 
-func restoreBackupAndApply(spicetifyVersion string) {
-	cmd.SpotifyKill()
-	cmd.Restore()
-	if err := utils.SetAutoApplyPaused(false); err != nil {
-		utils.PrintWarning("Failed to clear auto-apply pause after restore: " + err.Error())
+func updateCLI(exe, logPath, spicetifyVersion string) (bool, error) {
+	if spicetifyVersion == "Dev" {
+		return false, nil
 	}
-	cmd.Backup(spicetifyVersion, true)
-	cmd.Apply(spicetifyVersion)
-	utils.PrintSuccess("Restored Spotify, rebuilt backup, and reapplied Spicetify")
+
+	latest, err := utils.FetchLatestTag()
+	if err != nil || latest == spicetifyVersion {
+		return false, err
+	}
+
+	// update re-applies and launches Spotify on its own, so close it again if
+	// the user didn't have it open.
+	wasRunning := cmd.SpotifyIsRunning()
+	err = run(exe, logPath, "update")
+	if !wasRunning {
+		cmd.SpotifyKill()
+	}
+	return err == nil, err
+}
+
+func run(exe, logPath string, args ...string) error {
+	command := exec.Command(exe, args...)
+	output, err := command.CombinedOutput()
+	writeLog(logPath, "> spicetify "+strings.Join(args, " ")+"\n"+string(output))
+	return err
+}
+
+func writeLog(logPath, message string) {
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(logPath); err == nil && info.Size() > maxLogSize {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+
+	file, err := os.OpenFile(logPath, flags, 0600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	file.WriteString(time.Now().Format("2006-01-02 15:04:05 ") + message)
 }
